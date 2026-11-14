@@ -73,20 +73,23 @@ def get_owner_samples(con, jids, n=14):
                 return True
         return False
 
+    # S4 : UNIQUEMENT les messages du meme contact (pas de repli global -> pas de fuite prive)
     try:
-        done = False
         if jids:
             ph = ",".join("?" for _ in jids)
-            done = collect(con.execute(
+            collect(con.execute(
                 "SELECT content FROM messages WHERE chat_jid IN (%s) AND is_from_me=1 AND content<>'' "
                 "ORDER BY timestamp DESC LIMIT 60" % ph, tuple(jids)).fetchall())
-        if not done and len(out) < n:
-            collect(con.execute(
-                "SELECT content FROM messages WHERE is_from_me=1 AND content<>'' "
-                "ORDER BY timestamp DESC LIMIT 300").fetchall())
     except Exception:
         pass
     return out[:n]
+
+
+def _san_name(name):
+    """Assainit un nom de contact injecte dans le prompt (anti-injection)."""
+    s = re.sub(r"[^\w .@'-]", "", (name or ""), flags=re.UNICODE)
+    s = s.replace("\n", " ").replace("\r", " ").strip()
+    return s[:40] or "contact"
 
 
 def build_history(con, jids, limit):
@@ -168,6 +171,22 @@ def ollama_reply(system, messages, model, max_tokens=200):
         return None
 
 
+_BOT_SENT = []  # textes recemment envoyes par le bot (pour ignorer ses propres echos)
+
+
+def _mark_sent(t):
+    t = (t or "").strip()
+    if not t:
+        return
+    _BOT_SENT.append(t)
+    if len(_BOT_SENT) > 400:
+        del _BOT_SENT[:200]
+
+
+def _is_bot_echo(t):
+    return (t or "").strip() in _BOT_SENT
+
+
 def send_whatsapp(recipient, message):
     payload = json.dumps({"recipient": recipient, "message": message}).encode("utf-8")
     req = urllib.request.Request(
@@ -177,7 +196,10 @@ def send_whatsapp(recipient, message):
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             out = json.loads(resp.read().decode("utf-8"))
-        return bool(out.get("success")), out.get("message", "")
+        ok = bool(out.get("success"))
+        if ok:
+            _mark_sent(message)
+        return ok, out.get("message", "")
     except Exception as e:
         return False, str(e)
 
@@ -520,13 +542,19 @@ def should_skip_reply(reply):
     return False
 
 
-def _build_system(owner, name, sample_txt, ccfg, settings):
-    system = SYSTEM_TMPL.format(owner=owner, contact=name, samples=sample_txt)
+def _build_system(owner, name, sample_txt, ccfg, settings, facts=None):
+    name = _san_name(name)
+    system = SYSTEM_TMPL.format(owner=_san_name(owner), contact=name, samples=sample_txt)
     tone = (ccfg or {}).get("tone", "").strip()
     notes = (ccfg or {}).get("notes", "").strip()
     length = (ccfg or {}).get("length", "auto")
     system += ("\nReponds VRAIMENT au dernier message (adresse ce qui est dit ou demande), tout en restant "
                "court. N'envoie pas une reaction vide comme 'Oh' ou 'Ok' si une vraie reponse est attendue.")
+    system += ("\nLANGUE : reponds TOUJOURS dans la meme langue (et le meme registre : francais, anglais, "
+               "argot, pidgin...) que le dernier message de " + name + ".")
+    if facts:
+        mem = "; ".join(str(f) for f in facts[:30])
+        system += "\nMEMOIRE (ce dont tu te souviens sur " + name + ", utilise-le naturellement) : " + mem
     if tone:
         system += "\nConsigne pour ce contact : " + tone
     if notes:
@@ -573,7 +601,12 @@ def gen_reply_for(con, chat_jid, lm, settings, contacts):
     samples = get_owner_samples(con, jids, 14)
     sample_txt = "\n".join("- " + s for s in samples) if samples else "(peu d'exemples : reste tres court et familier)"
     ccfg = _contact_cfg(jids, contacts)
-    system = _build_system(owner, name, sample_txt, ccfg, settings)
+    try:
+        mem_key = ns.send_recipient(chat_jid, lm)
+        facts = ns.load_json("memory.json", {}).get(mem_key, [])
+    except Exception:
+        facts = []
+    system = _build_system(owner, name, sample_txt, ccfg, settings, facts=facts)
     user = ("Voici votre conversation WhatsApp (du plus ancien au plus recent). "
             "Ecris UNIQUEMENT le prochain message de " + owner + " (une seule reponse, dans son style) "
             "qui repond au dernier message de " + name + " :\n\n" + transcript + "\n" + owner + " :")
@@ -674,6 +707,7 @@ def main():
     rate = {}  # jid canonique -> [timestamps d'envoi]
     afk_sent = {}  # recipient canonique -> dernier ts d'auto-reponse AFK
     owner_num = ""  # numero du proprietaire (detecte depuis un message is_from_me)
+    last_presence = 0.0  # dernier envoi de presence (always-online)
     start_ts = time.time()
     try:
         lm0 = ns.load_lidmap()
@@ -721,6 +755,7 @@ def main():
     ns.write_event_offset(event_offset)
 
     while True:
+        con = None
         try:
             settings = ns.load_settings()
             contacts = ns.load_contacts()
@@ -742,6 +777,10 @@ def main():
                 content = (r["content"] or "").strip()
                 is_me = bool(r["is_from_me"])
 
+                # C1 : ignorer les propres messages du bot (evite auto-AFK et commandes sur ses echos)
+                if is_me and _is_bot_echo(content):
+                    continue
+
                 # ---- COMMANDES (prioritaire, fonctionne meme en pause) ----
                 if settings["commands_enabled"] and content and content.startswith(settings["command_prefix"]):
                     snum = (r["sender"] or "").split("@")[0].split(":")[0]
@@ -754,7 +793,8 @@ def main():
                             handle_command(con, chat, r, settings, contacts, lm, dry, start_ts)
                         except Exception as e:
                             print("cmd erreur:", e)
-                    continue
+                        continue
+                    # non autorise : laisser le flux persona traiter (ne pas avaler)
 
                 # Auto-desactivation AFK quand TOI tu ecris (hors commande)
                 if is_me and settings["afk"] and content and not content.startswith(settings["command_prefix"]):
@@ -803,6 +843,13 @@ def main():
                             wd[snum2] = wd.get(snum2, 0) + 1
                             limit = int(settings.get("warn_limit", 3))
                             if not dry:
+                                try:  # suppression reelle du message fautif
+                                    urllib.request.urlopen(urllib.request.Request(
+                                        ns.bridge_url() + "/api/delete",
+                                        data=json.dumps({"chat": chat, "id": r["id"], "sender": r["sender"] or chat, "from_me": bool(r["is_from_me"])}).encode("utf-8"),
+                                        headers={"content-type": "application/json"}, method="POST"), timeout=15)
+                                except Exception:
+                                    pass
                                 if wd[snum2] >= limit:
                                     send_with_mentions(chat, "🚫 @%s expulse (%s)" % (snum2, bad), [r["sender"] or chat])
                                     try:
@@ -935,6 +982,18 @@ def main():
                 except Exception as e:
                     print("rappel erreur:", e)
 
+            # Presence periodique (always-online)
+            if settings.get("alwaysonline") and not dry and time.time() - last_presence > 50:
+                last_presence = time.time()
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(
+                        ns.bridge_url() + "/api/presence",
+                        data=json.dumps({"available": True}).encode("utf-8"),
+                        headers={"content-type": "application/json"}, method="POST"), timeout=10):
+                        pass
+                except Exception:
+                    pass
+
             # Evenements du bridge (join/leave/revoke/edit)
             evs, event_offset = ns.read_new_events(event_offset)
             if evs:
@@ -944,13 +1003,19 @@ def main():
                         handle_event(ev, lm, dry, owner_num)
                     except Exception as e:
                         print("event erreur:", e)
-            con.close()
         except KeyboardInterrupt:
             print("\nArret.")
             return
-        except Exception as e:
-            print("boucle erreur:", e)
-        time.sleep(settings["poll_seconds"])
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        finally:
+            try:
+                if con is not None:
+                    con.close()
+            except Exception:
+                pass
+        time.sleep(max(1, int((ns.load_settings() or {}).get("poll_seconds", 3) or 3)))
 
 
 if __name__ == "__main__":

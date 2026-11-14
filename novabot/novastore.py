@@ -8,8 +8,33 @@ import json
 import os
 import sqlite3
 import tempfile
+import time as _time
+import traceback
 from datetime import date
 from pathlib import Path
+
+
+def _backup_corrupt(path):
+    try:
+        bk = str(path) + ".corrupt-%d" % int(_time.time())
+        os.replace(str(path), bk)
+        print("[novastore] fichier illisible mis de cote:", bk)
+    except Exception:
+        pass
+
+
+def _read_json(path, default):
+    """Lit un JSON. FileNotFoundError -> defaut (silencieux). Corrompu -> log +
+    sauvegarde .corrupt-<ts> (jamais ecrase par les defauts) + defaut."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default() if callable(default) else default
+    except (json.JSONDecodeError, OSError, ValueError, UnicodeDecodeError) as e:
+        print("[novastore] lecture %s illisible: %s" % (path, e))
+        traceback.print_exc()
+        _backup_corrupt(path)
+        return default() if callable(default) else default
 
 HERE = Path(__file__).resolve().parent
 ENV_FILE = HERE / ".env"
@@ -145,36 +170,20 @@ _LIST_KEYS = ("plugins_disabled", "sudo", "antiword_list")
 
 
 def load_json(name, default):
-    try:
-        return json.loads((HERE / name).read_text(encoding="utf-8"))
-    except Exception:
-        return default() if callable(default) else default
+    return _read_json(HERE / name, default)
 
 
 def save_json(name, data):
     try:
         _atomic_write(HERE / name, json.dumps(data, ensure_ascii=False, indent=2))
-    except Exception:
-        pass
+        return True
+    except Exception as e:
+        print("[novastore] save_json %s echoue: %s" % (name, e))
+        traceback.print_exc()
+        return False
 
 
-def load_settings():
-    s = dict(DEFAULT_SETTINGS)
-    try:
-        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            s.update(data)
-    except Exception:
-        env = load_env()
-        if env.get("OWNER_NAME"):
-            s["owner_name"] = env["OWNER_NAME"]
-        if env.get("AI_MODEL"):
-            s["model"] = env["AI_MODEL"]
-        if env.get("HISTORY_LIMIT"):
-            try:
-                s["history_limit"] = int(env["HISTORY_LIMIT"])
-            except Exception:
-                pass
+def _coerce_settings(s):
     for k in _INT_KEYS:
         try:
             s[k] = int(s[k])
@@ -189,20 +198,44 @@ def load_settings():
         s["command_prefix"] = "."
     if not isinstance(s.get("afk_reason"), str):
         s["afk_reason"] = ""
+    # bornes de securite
+    s["poll_seconds"] = max(1, s["poll_seconds"])
+    s["delay_min"] = max(0, s["delay_min"])
+    s["delay_max"] = max(s["delay_min"], s["delay_max"])
+    s["rate_per_hour"] = max(1, s["rate_per_hour"])
+    s["history_limit"] = max(1, min(500, s["history_limit"]))
+    s["broadcast_limit"] = max(1, min(500, s["broadcast_limit"]))
+    s["warn_limit"] = max(1, min(50, s["warn_limit"]))
+    s["afk_cooldown_min"] = max(1, s["afk_cooldown_min"])
+    s["debounce_seconds"] = max(0, min(120, s["debounce_seconds"]))
+    s["transcript_turns"] = max(4, min(100, s["transcript_turns"]))
     return s
+
+
+def load_settings():
+    s = dict(DEFAULT_SETTINGS)
+    data = _read_json(SETTINGS_FILE, None)
+    if isinstance(data, dict):
+        s.update(data)
+    else:
+        env = load_env()
+        if env.get("OWNER_NAME"):
+            s["owner_name"] = env["OWNER_NAME"]
+        if env.get("AI_MODEL"):
+            s["model"] = env["AI_MODEL"]
+        if env.get("HISTORY_LIMIT"):
+            try:
+                s["history_limit"] = int(env["HISTORY_LIMIT"])
+            except Exception:
+                pass
+    return _coerce_settings(s)
 
 
 def save_settings(partial):
     s = load_settings()
     if partial:
         s.update(partial)
-    for k in _INT_KEYS:
-        try:
-            s[k] = int(s[k])
-        except Exception:
-            s[k] = DEFAULT_SETTINGS[k]
-    for k in _BOOL_KEYS:
-        s[k] = bool(s[k])
+    s = _coerce_settings(s)
     _atomic_write(SETTINGS_FILE, json.dumps(s, ensure_ascii=False, indent=2))
     return s
 
@@ -213,9 +246,8 @@ DEFAULT_CONTACT = {"enabled": True, "tone": "", "length": "auto", "notes": ""}
 
 def load_contacts():
     """Retourne {jid: {enabled, tone, length}}. Migre l'ancien format liste."""
-    try:
-        data = json.loads(CONTACTS_FILE.read_text(encoding="utf-8"))
-    except Exception:
+    data = _read_json(CONTACTS_FILE, None)
+    if data is None:
         return {}
     out = {}
     if isinstance(data, list):
@@ -262,11 +294,8 @@ def _today():
 
 
 def load_stats():
-    try:
-        data = json.loads(STATS_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError
-    except Exception:
+    data = _read_json(STATS_FILE, dict)
+    if not isinstance(data, dict):
         data = {}
     data.setdefault("total_received", 0)
     data.setdefault("total_sent", 0)
@@ -306,11 +335,8 @@ GLOBAL_KEY = "__global__"
 
 
 def load_automations():
-    try:
-        d = json.loads(AUTO_FILE.read_text(encoding="utf-8"))
-        if not isinstance(d, dict):
-            raise ValueError
-    except Exception:
+    d = _read_json(AUTO_FILE, dict)
+    if not isinstance(d, dict):
         d = {}
     if not isinstance(d.get("filters"), dict):
         d["filters"] = {}          # {chatkey|"__global__": [ {trigger, reply, mode} ]}
@@ -507,14 +533,20 @@ def is_group(jid):
 
 def load_lidmap():
     m = {"l2p": {}, "p2l": {}}
+    con = None
     try:
         con = sqlite3.connect("file:" + wa_db() + "?mode=ro", uri=True, timeout=5)
         for lid, pn in con.execute("SELECT lid, pn FROM whatsmeow_lid_map"):
             m["l2p"][str(lid)] = str(pn)
             m["p2l"][str(pn)] = str(lid)
-        con.close()
     except Exception:
         pass
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
     return m
 
 

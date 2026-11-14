@@ -17,9 +17,9 @@ Endpoints bridge dispo : `/api/send` (+mentions, media_path), `/api/download`, `
 | antifake | ➕ | config groupe (kick numéro hors indicatifs autorisés, sur join) |
 | antigm | 🌉 | besoin métadonnée mention + delete |
 | antigstatus | 🌉 | besoin endpoint statut |
-| antilink | ➕ | config groupe, action warn/kick (delete = 🌉) |
+| antilink | ➕ | groupe: supprime le message (/api/delete) + warn/kick |
 | antispam | ➕ | config groupe, flood → warn/kick |
-| antiword | ➕ | config groupe, mots bannis → warn/kick (delete = 🌉) |
+| antiword | ➕ | groupe: supprime + warn/kick |
 | apk | 🔧 | besoin API/yt-dlp |
 | aunmute | ➕ | alias de unmute |
 | avm | ➕ | alias de tomp3/toaudio (voice note) |
@@ -27,7 +27,7 @@ Endpoints bridge dispo : `/api/send` (+mentions, media_path), `/api/download`, `
 | bass | ➕ | ffmpeg audio |
 | bing | ➕ | alias IA (Ollama) |
 | black | ➕ | ImageMagick (N&B) |
-| block | 🌉 | besoin endpoint block |
+| block | ➕ | /api/block |
 | bloody | 🚫 | overlay/asset art |
 | bokeh | ➕ | ImageMagick (flou) |
 | budget | ➕ | finance locale (json) |
@@ -47,13 +47,13 @@ Endpoints bridge dispo : `/api/send` (+mentions, media_path), `/api/download`, `
 | dark | ➕ | ImageMagick (assombrir) |
 | delbudget | ➕ | finance |
 | delcmd | ➕ | commandes custom |
-| delete | 🌉 | besoin endpoint delete |
+| delete | ➕ | /api/delete (dernier msg) |
 | delgreet | ➕ | alias welcome/goodbye off |
 | delschedule | ➕ | alias cancel (reminder) |
 | delvar | ➕ | reset d'une var |
 | demon | 🚫 | overlay art |
 | demote | ✅ | |
-| dlt | 🌉 | besoin endpoint delete |
+| dlt | ➕ | /api/delete |
 | dyno | 🚫 | hébergement |
 | enhance | ➕ | ImageMagick (netteté/contraste) basique |
 | exif | ➕ | sticker packname (best-effort) |
@@ -62,7 +62,7 @@ Endpoints bridge dispo : `/api/send` (+mentions, media_path), `/api/download`, `
 | fb | ➕ | yt-dlp (python -m yt_dlp) |
 | filter | ✅ | |
 | forward | 🌉 | besoin endpoint forward |
-| fullpp | 🌉 | besoin endpoint pp |
+| fullpp | ➕ | /api/group-photo |
 | fullss | 🔧 | screenshot web (besoin outil) |
 | gandm | ➕ | alias list |
 | gauth | 🚫 | auth |
@@ -75,7 +75,7 @@ Endpoints bridge dispo : `/api/send` (+mentions, media_path), `/api/download`, `
 | ginfo | ➕ | infos groupe (/api/group) |
 | gjid | ➕ | alias jid groupe |
 | goodbye | ✅ | |
-| gpp | 🌉 | besoin endpoint pp |
+| gpp | ➕ | /api/group-photo |
 | gpt | ➕ | alias IA (Ollama) |
 | groq | ➕ | alias IA (Ollama) |
 | gstatus | 🌉 | besoin endpoint statut |
@@ -88,13 +88,13 @@ Endpoints bridge dispo : `/api/send` (+mentions, media_path), `/api/download`, `
 | inactive | ➕ | membres inactifs (messages.db + /api/group) |
 | income | ➕ | finance |
 | insta | ➕ | yt-dlp (python -m yt_dlp) |
-| invite | 🌉 | besoin endpoint lien d'invitation |
-| ison | 🌉 | besoin endpoint présence |
+| invite | ➕ | lien d'invitation (/api/group-invite) |
+| ison | 🌉 | IsOnWhatsApp non expose |
 | jid | ➕ | alias id |
-| join | 🌉 | besoin endpoint join invite |
+| join | ➕ | /api/group-join |
 | kick | ✅ | |
 | kiss | 🔧 | gif API |
-| left | 🌉 | besoin endpoint leave |
+| left | ➕ | /api/group-leave |
 | list | ➕ | membres (/api/group) |
 | look | 🚫 | overlay art |
 | low | ➕ | ImageMagick (basse lumière) |
@@ -110,7 +110,7 @@ Endpoints bridge dispo : `/api/send` (+mentions, media_path), `/api/download`, `
 | msgs | ➕ | compteur messages par membre |
 | mute | ✅ | |
 | news | ➕ | RSS (urllib, sans clé) |
-| online | 🌉 | besoin endpoint présence |
+| online | ➕ | /api/presence |
 | pdf | ➕ | images→pdf (ImageMagick) |
 | pdm | ➕ | config annonce promote/demote |
 | pencil | ➕ | ImageMagick (croquis) |
@@ -121,12 +121,12 @@ Endpoints bridge dispo : `/api/send` (+mentions, media_path), `/api/download`, `
 | ping | ✅ | |
 | plugin | ➕ | alias plugins |
 | poll | ✅ | |
-| pp | 🌉 | besoin endpoint pp |
+| pp | ➕ | /api/group-photo (gpp) |
 | promote | ✅ | |
 | pstop | ➕ | stop filtre privé |
 | qr | ✅ | |
 | react | ✅ | |
-| read | 🌉 | besoin endpoint read |
+| read | ➕ | /api/read |
 | reboot | 🚫 | hébergement |
 | reddit | ➕ | yt-dlp (python -m yt_dlp) |
 | reminder | ✅ | |
@@ -134,7 +134,7 @@ Endpoints bridge dispo : `/api/send` (+mentions, media_path), `/api/download`, `
 | reset | ➕ | réinit réglages (owner) |
 | restart | 🚫 | hébergement |
 | reverse | ✅ | |
-| revoke | 🌉 | besoin endpoint revoke invite |
+| revoke | ➕ | regenere le lien (/api/group-invite reset) |
 | rmbg | 🔧 | besoin API/outil |
 | rotate | ➕ | ffmpeg/ImageMagick |
 | save | ➕ | sauver vers soi (texte) |
@@ -166,7 +166,7 @@ Endpoints bridge dispo : `/api/send` (+mentions, media_path), `/api/download`, `
 | trt | ➕ | alias tr (traduction) |
 | tts | ➕ | Windows SAPI → audio |
 | twitter | ➕ | yt-dlp (python -m yt_dlp) |
-| unblock | 🌉 | besoin endpoint |
+| unblock | ➕ | /api/block |
 | unmute | ✅ | |
 | upload | 🌉/🔧 | host externe |
 | url | ➕ | alias raccourci |
@@ -197,3 +197,6 @@ alwaysonline, autostatusview, cmd-reaction (creact), mention (auto), rejectcall,
 - Groupe : kick/add/promote/demote/gname/gdesc/mute/unmute/react/poll/vote + tag(all/admins/notadmins/caché)/tagall/everyone/list/gandm/ginfo/cinfo/msgs/inactive/warn/wrg/pdm + welcome/goodbye/getgreet/delgreet + modération antilink/antiword(+antispam/antifake config) = ➕. Restent 🌉 (nouveaux endpoints bridge) : invite/revoke/join/left/block/unblock/pp/fullpp/gpp/forward/delete/dlt/clear/common/online/ison/read/status*.
 - Config : vars/set/get/allvar/setvar/getvar/delvar, warn-limit, sticker-packname, cmd-reaction, auto-mention (+ alwaysonline/rejectcall/send-read/antibot stockés, effet = 🌉). Commandes custom setcmd/getcmd/delcmd/allcmd. Finance budget/expense/income/delbudget/histo. Jeux tictactoe/wcg. IA gpt/gemini/groq/bing/lydia/openrouter → Ollama local.
 - Non-pertinent (hébergement/VPS/auth) : backup/dyno/reboot/restart/shutdown/update/gauth/ytlogin, et art-overlays sans assets.
+
+## Phase 3 (8 nouveaux endpoints bridge câblés)
+Passent de 🌉 à **fait** : invite, revoke, join, left/leave, gpp/setpp/fullpp (photo de groupe), delete/dlt (supprime le dernier message pour tout le monde), block/unblock, read, online/offline/alwaysonline (presence ; always-online = envoi périodique dans la boucle du brain). **antilink/antiword** suppriment désormais réellement le message fautif via /api/delete (+ avertissement/kick). Reste 🌉 : ison (IsOnWhatsApp non exposé), forward, clear, common, call/rejectcall, status/gstatus/scstatus/setstatus/autostatusview/antigstatus/antigm. NOVA = 231 commandes.

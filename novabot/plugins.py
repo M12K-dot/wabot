@@ -15,9 +15,11 @@ import base64 as _b64
 import datetime as _dt
 import hashlib
 import html as _html
+import ipaddress
 import json
 import operator as _op
 import os
+import socket
 import random
 import re
 import secrets
@@ -26,6 +28,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -34,6 +37,7 @@ import uuid as _uuid
 from pathlib import Path
 
 import novastore as ns
+import voicestudio_client as vs
 
 REGISTRY = []
 _BY_NAME = {}
@@ -79,26 +83,59 @@ def dispatch(ctx):
 
 
 # ======================= helpers web (stdlib) =======================
-def _http_get(url, timeout=8, headers=None):
+_HTTP_MAX = 2_000_000  # cap de lecture (2 Mo)
+
+
+def _host_is_public(host):
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return False
+    for info in infos:
+        ip = info[4][0]
+        try:
+            a = ipaddress.ip_address(ip)
+        except Exception:
+            return False
+        if (a.is_private or a.is_loopback or a.is_link_local or a.is_reserved
+                or a.is_multicast or a.is_unspecified):
+            return False
+    return True
+
+
+def _guard_url(url):
+    """http/https uniquement + hote public (anti-SSRF). Leve ValueError sinon."""
+    u = urllib.parse.urlparse(url or "")
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("url non autorisee (http/https requis)")
+    if not _host_is_public(u.hostname):
+        raise ValueError("hote prive/local refuse")
+
+
+def _http_get(url, timeout=8, headers=None, internal=False):
+    # internal=True : appel vers un service interne de confiance (bridge/ollama) -> pas de garde SSRF
+    if not internal:
+        _guard_url(url)
     h = {"User-Agent": "Mozilla/5.0 (NOVA-bot)"}
     if headers:
         h.update(headers)
     req = urllib.request.Request(url, headers=h)
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "replace")
+        return r.read(_HTTP_MAX).decode("utf-8", "replace")
 
 
-def _http_json(url, timeout=8, headers=None):
-    return json.loads(_http_get(url, timeout, headers))
+def _http_json(url, timeout=8, headers=None, internal=False):
+    return json.loads(_http_get(url, timeout, headers, internal))
 
 
 def _http_bytes(url, timeout=12, headers=None):
+    _guard_url(url)
     h = {"User-Agent": "Mozilla/5.0 (NOVA-bot)"}
     if headers:
         h.update(headers)
     req = urllib.request.Request(url, headers=h)
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+        return r.read(_HTTP_MAX)
 
 
 def _enc(s):
@@ -209,7 +246,12 @@ def _safe_eval(node):
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
         return node.value
     if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_OPS:
-        return _ALLOWED_OPS[type(node.op)](_safe_eval(node.left), _safe_eval(node.right))
+        left = _safe_eval(node.left)
+        right = _safe_eval(node.right)
+        if isinstance(node.op, ast.Pow):
+            if abs(right) > 1000 or abs(left) > 1e6:
+                raise ValueError("exposant/base hors limites")
+        return _ALLOWED_OPS[type(node.op)](left, right)
     if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_OPS:
         return _ALLOWED_OPS[type(node.op)](_safe_eval(node.operand))
     raise ValueError("expression non autorisee")
@@ -217,10 +259,13 @@ def _safe_eval(node):
 
 @command("calc", desc="Calculatrice: calc <expression>", category="Outils", aliases=("math",))
 def _calc(ctx):
-    if not ctx.text.strip():
+    t = ctx.text.strip()
+    if not t:
         return "usage: %scalc 2*(3+4)" % ctx.prefix
+    if len(t) > 200:
+        return "expression trop longue (200 car max)"
     try:
-        return "= " + str(_safe_eval(ast.parse(ctx.text, mode="eval")))
+        return "= " + str(_safe_eval(ast.parse(t, mode="eval")))
     except Exception:
         return "expression invalide"
 
@@ -555,7 +600,7 @@ def _tagall(ctx):
         return "commande de groupe uniquement"
     base = _bridge_base()
     try:
-        data = _http_json(base + "/api/group?jid=" + _enc(ctx.chat_jid), timeout=15)
+        data = _http_json(base + "/api/group?jid=" + _enc(ctx.chat_jid), timeout=15, internal=True)
     except Exception as e:
         return "impossible de recuperer les membres: " + str(e)
     parts = [p for p in (data.get("participants") or []) if p.get("jid")]
@@ -1579,7 +1624,7 @@ def _group_only(ctx):
 
 def _group_info(jid):
     try:
-        return _http_json(_bridge_base() + "/api/group?jid=" + _enc(jid), timeout=12)
+        return _http_json(_bridge_base() + "/api/group?jid=" + _enc(jid), timeout=12, internal=True)
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -1684,13 +1729,21 @@ def _inactive(ctx):
     info = _group_info(ctx.chat_jid)
     if not info.get("success"):
         return "🚫 " + info.get("error", "indispo")
+    con = None
     try:
         con = ns.db_connect()
         active = set((r["sender"] or "").split("@")[0].split(":")[0]
                      for r in con.execute("SELECT DISTINCT sender FROM messages WHERE chat_jid=? AND sender<>''", (ctx.chat_jid,)).fetchall())
-        con.close()
-    except Exception:
-        active = set()
+    except Exception as e:
+        return "🚫 base indisponible (%s) — liste non calculee (aucune action)" % e
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    if not active:
+        return "ℹ️ aucun message en base pour ce groupe — impossible de determiner les inactifs"
     inact = [m for m in info.get("participants", []) if (m.get("phone") or m.get("user")) not in active and m.get("user") not in active]
     if not inact:
         return "✅ tout le monde a parle (selon la base)"
@@ -2095,34 +2148,52 @@ def _color(ctx):
 
 
 # ---- TTS (Windows SAPI, local) ----
-@command("tts", desc="Synthese vocale: tts <texte>", category="Medias", aliases=("say", "voice"))
+@command("tts", desc="Synthese vocale (VoiceStudio, fallback SAPI): tts <texte>",
+         category="Medias", aliases=("say", "voice"))
 def _tts(ctx):
     txt = ctx.text.strip()
     if not txt:
         return "usage: %stts <texte>" % ctx.prefix
+    if len(txt) > 1500:
+        txt = txt[:1500]
     if getattr(ctx, "dry", False):
         return "[DRY] tts: " + txt[:40]
-    ps = _which("powershell", "pwsh")
-    if not ps:
-        return "🔧 PowerShell requis (TTS Windows)"
-    wav = _tmp("wav")
-    script = ("Add-Type -AssemblyName System.Speech; "
-              "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-              "$s.SetOutputToWaveFile('%s'); $s.Speak([Console]::In.ReadToEnd()); $s.Dispose()") % wav.replace("'", "''")
-    try:
-        subprocess.run([ps, "-NoProfile", "-Command", script], input=txt.encode("utf-8"), capture_output=True, timeout=60)
-    except Exception as e:
-        return "🚫 tts: " + str(e)
-    if not os.path.exists(wav):
-        return "🚫 tts indisponible"
-    out = wav
-    if _ff():
-        mp3 = _tmp("mp3")
-        ok, _e = _run([_ff(), "-y", "-i", wav, mp3])
-        if ok:
-            out = mp3
-    ok2, _m = ctx.send_media(out)
-    return None if ok2 else "echec envoi"
+    voice = (ctx.settings.get("tts_voice") or "alloy")
+
+    def _work():
+        try:
+            path, engine = vs.tts_with_fallback(
+                txt, voice=voice, language="fr", fmt="mp3", settings=ctx.settings)
+        except Exception as e:
+            ctx.send("🚫 audio indisponible : %s" % e)
+            return
+        ok, m = ctx.send_media(path)
+        if not ok:
+            ctx.send("🚫 echec envoi audio (%s)" % m)
+
+    threading.Thread(target=_work, daemon=True).start()
+    return "🎙️ génération de l'audio…"
+
+
+@command("transcribe", desc="Transcrit la derniere note vocale (VoiceStudio)",
+         category="Medias", aliases=("vn", "totext", "stt"))
+def _transcribe(ctx):
+    if getattr(ctx, "dry", False):
+        return "[DRY] transcrirait la derniere note vocale"
+    path, info = ctx.download_last(("audio",))
+    if not path:
+        return "🚫 aucune note vocale recente a transcrire (%s)" % (info or "")
+
+    def _work():
+        try:
+            out = vs.transcribe(path, language="fr", settings=ctx.settings)
+        except Exception as e:
+            ctx.send("🚫 transcription indisponible : %s" % e)
+            return
+        ctx.send(("📝 " + out) if out else "🤷 rien compris dans l'audio")
+
+    threading.Thread(target=_work, daemon=True).start()
+    return "👂 transcription en cours…"
 
 
 # ---- Downloaders (yt-dlp via python -m yt_dlp) ----
@@ -2139,31 +2210,42 @@ def _ytdlp_ok():
 
 
 def _download_url(ctx, kind="video", query=None):
-    src = query if query else ctx.text.strip()
+    is_search = query is not None
+    src = query if is_search else ctx.text.strip()
     if not src:
         return "usage: %s%s <url ou recherche>" % (ctx.prefix, ctx.command)
+    if not is_search:
+        u = urllib.parse.urlparse(src)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return "🚫 url invalide (http/https requis)"
+    if src.startswith("-"):
+        return "🚫 source invalide"
     if getattr(ctx, "dry", False):
         return "[DRY] telechargerait (%s): %s" % (kind, src[:60])
     if not _ytdlp_ok():
         return "🔧 yt-dlp requis (python -m yt_dlp)"
     d = tempfile.mkdtemp(prefix="novadl_")
-    outtmpl = os.path.join(d, "%(title).50s.%(ext)s")
-    cmd = _ytdlp_cmd() + ["--no-playlist", "--no-warnings", "--max-filesize", "80M", "-o", outtmpl]
-    if kind == "audio":
-        cmd += ["-x", "--audio-format", "mp3"]
-    else:
-        cmd += ["-f", "mp4/bv*+ba/best", "--merge-output-format", "mp4"]
-    cmd += [src]
-    ok, e = _run(cmd, timeout=300)
-    files = [os.path.join(d, f) for f in os.listdir(d)] if os.path.isdir(d) else []
-    files = [f for f in files if os.path.isfile(f)]
-    if not files:
+    try:
+        outtmpl = os.path.join(d, "%(title).50s.%(ext)s")
+        cmd = _ytdlp_cmd() + ["--ignore-config", "--no-exec", "--no-plugin-dirs",
+                              "--no-playlist", "--no-warnings", "--max-filesize", "80M", "-o", outtmpl]
+        if kind == "audio":
+            cmd += ["-x", "--audio-format", "mp3"]
+        else:
+            cmd += ["-f", "mp4/bv*+ba/best", "--merge-output-format", "mp4"]
+        cmd += ["--", src]
+        ok, e = _run(cmd, timeout=300)
+        if not ok:
+            return "🚫 echec telechargement" + ((" (" + e[:90] + ")") if e else "")
+        files = [os.path.join(d, f) for f in os.listdir(d)] if os.path.isdir(d) else []
+        files = [f for f in files if os.path.isfile(f) and not f.endswith((".part", ".ytdl", ".temp"))]
+        if not files:
+            return "🚫 aucun fichier produit"
+        f = max(files, key=os.path.getsize)
+        ok2, msg = ctx.send_media(f)
+        return None if ok2 else "🚫 echec envoi: " + str(msg)
+    finally:
         shutil.rmtree(d, ignore_errors=True)
-        return "🚫 echec telechargement" + ((" (" + e[:90] + ")") if e else "")
-    f = max(files, key=os.path.getsize)
-    ok2, msg = ctx.send_media(f)
-    shutil.rmtree(d, ignore_errors=True)
-    return None if ok2 else "🚫 echec envoi: " + str(msg)
 
 
 def _yt_dispatch(ctx, kind):
@@ -2216,6 +2298,349 @@ register("getschedule", (), "Liste les rappels (alias reminders)", "Automations"
 register("delschedule", (), "Annule un rappel (alias cancel)", "Automations", _cancel)
 register("pfilter", (), "Filtre (alias filter)", "Automations", _filter)
 register("pstop", (), "Supprime un filtre (alias stop)", "Automations", _stopf)
+
+
+# ======================= Phase 3 : nouveaux endpoints bridge =======================
+def _bridge_post_json(path, payload, timeout=30):
+    try:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(_bridge_base() + path, data=data,
+                                     headers={"content-type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            return {"success": False, "error": "HTTP %s" % e.code}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+def _last_msg(ctx):
+    try:
+        con = ns.db_connect()
+        jids = ns.equiv_jids(ctx.chat_jid, ctx.lm)
+        ph = ",".join("?" for _ in jids)
+        row = con.execute("SELECT id, sender, is_from_me FROM messages WHERE chat_jid IN (%s) "
+                          "ORDER BY timestamp DESC LIMIT 1" % ph, tuple(jids)).fetchone()
+        con.close()
+        return row
+    except Exception:
+        return None
+
+
+@command("invite", desc="Lien d'invitation du groupe", category="Groupe")
+def _invite(ctx):
+    g = _grp_guard(ctx)
+    if g:
+        return g
+    if getattr(ctx, "dry", False):
+        return "[DRY] lien d'invitation"
+    r = _bridge_post_json("/api/group-invite", {"jid": ctx.chat_jid, "reset": False})
+    return ("🔗 " + r.get("link", "")) if r.get("success") else "🚫 " + r.get("error", "echec (bot admin ?)")
+
+
+@command("revoke", desc="Regenere le lien d'invitation", category="Groupe")
+def _revoke(ctx):
+    g = _grp_guard(ctx)
+    if g:
+        return g
+    if getattr(ctx, "dry", False):
+        return "[DRY] revoke lien"
+    r = _bridge_post_json("/api/group-invite", {"jid": ctx.chat_jid, "reset": True})
+    return ("🔗 nouveau lien : " + r.get("link", "")) if r.get("success") else "🚫 " + r.get("error", "echec")
+
+
+@command("join", desc="Rejoindre un groupe: join <lien>", category="Groupe")
+def _join(ctx):
+    g = _sudo_guard(ctx)
+    if g:
+        return g
+    code = ctx.text.strip()
+    if not code:
+        return "usage: %sjoin <lien d'invitation>" % ctx.prefix
+    if getattr(ctx, "dry", False):
+        return "[DRY] join " + code
+    r = _bridge_post_json("/api/group-join", {"code": code})
+    return ("✅ rejoint : " + r.get("jid", "")) if r.get("success") else "🚫 " + r.get("error", "echec")
+
+
+@command("left", desc="Quitter le groupe", category="Groupe", aliases=("leave",))
+def _left(ctx):
+    g = _grp_guard(ctx)
+    if g:
+        return g
+    if getattr(ctx, "dry", False):
+        return "[DRY] quitter le groupe"
+    ok, err = _bridge_post("/api/group-leave", {"jid": ctx.chat_jid})
+    return "👋 groupe quitte" if ok else "🚫 " + (err or "echec")
+
+
+@command("gpp", desc="Change la photo du groupe (derniere image)", category="Groupe", aliases=("setpp", "fullpp"))
+def _gpp(ctx):
+    g = _grp_guard(ctx)
+    if g:
+        return g
+    if getattr(ctx, "dry", False):
+        return "[DRY] photo de groupe"
+    path, err = ctx.download_last(("image",))
+    if not path:
+        return "🚫 " + err
+    ok, er = _bridge_post("/api/group-photo", {"jid": ctx.chat_jid, "image_path": path})
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+    return "🖼️ photo du groupe mise a jour" if ok else "🚫 " + (er or "echec (bot admin ?)")
+
+
+@command("delete", desc="Supprime le dernier message du chat", category="Groupe", aliases=("dlt",))
+def _delete(ctx):
+    g = _sudo_guard(ctx)
+    if g:
+        return g
+    row = _last_msg(ctx)
+    if not row:
+        return "aucun message a supprimer"
+    if getattr(ctx, "dry", False):
+        return "[DRY] supprimerait %s" % row["id"]
+    ok, err = _bridge_post("/api/delete", {"chat": ctx.chat_jid, "id": row["id"],
+                                           "sender": row["sender"] or ctx.chat_jid, "from_me": bool(row["is_from_me"])})
+    return "🗑️ supprime pour tout le monde" if ok else "🚫 " + (err or "echec (admin requis ?)")
+
+
+def _block(ctx, blk):
+    g = _sudo_guard(ctx)
+    if g:
+        return g
+    if not ctx.args:
+        return "usage: %s%s <numero>" % (ctx.prefix, ctx.command)
+    num = "".join(c for c in ctx.args[0] if c.isdigit())
+    if not num:
+        return "numero invalide"
+    if getattr(ctx, "dry", False):
+        return "[DRY] %s %s" % ("block" if blk else "unblock", num)
+    ok, err = _bridge_post("/api/block", {"jid": num + "@s.whatsapp.net", "block": blk})
+    if ok:
+        return ("🚫 %s bloque" % num) if blk else ("✅ %s debloque" % num)
+    return "🚫 " + (err or "echec")
+
+
+@command("block", desc="Bloque un contact: block <num>", category="Bot")
+def _blockc(ctx):
+    return _block(ctx, True)
+
+
+@command("unblock", desc="Debloque un contact: unblock <num>", category="Bot")
+def _unblockc(ctx):
+    return _block(ctx, False)
+
+
+@command("read", desc="Marque le dernier message comme lu", category="Bot")
+def _read(ctx):
+    row = _last_msg(ctx)
+    if not row:
+        return "aucun message"
+    if getattr(ctx, "dry", False):
+        return "[DRY] read"
+    ok, err = _bridge_post("/api/read", {"chat": ctx.chat_jid, "id": row["id"], "sender": row["sender"] or ctx.chat_jid})
+    return "✅ marque lu" if ok else "🚫 " + (err or "echec")
+
+
+@command("online", desc="Presence en ligne (+ always-online)", category="Bot", aliases=("alwaysonline",))
+def _online(ctx):
+    g = _sudo_guard(ctx)
+    if g:
+        return g
+    if ctx.command == "alwaysonline":
+        ns.save_settings({"alwaysonline": True})
+    if getattr(ctx, "dry", False):
+        return "[DRY] presence en ligne"
+    ok, err = _bridge_post("/api/presence", {"available": True})
+    extra = " (always-online active)" if ctx.command == "alwaysonline" else ""
+    return ("🟢 en ligne" + extra) if ok else "🚫 " + (err or "echec")
+
+
+@command("offline", desc="Presence hors ligne (desactive always-online)", category="Bot")
+def _offline(ctx):
+    g = _sudo_guard(ctx)
+    if g:
+        return g
+    ns.save_settings({"alwaysonline": False})
+    if getattr(ctx, "dry", False):
+        return "[DRY] presence hors ligne"
+    ok, err = _bridge_post("/api/presence", {"available": False})
+    return "⚪ hors ligne" if ok else "🚫 " + (err or "echec")
+
+
+@command("ison", desc="Verifie si un numero est sur WhatsApp (indispo)", category="Groupe")
+def _ison(ctx):
+    return "ℹ️ verification 'sur WhatsApp' indisponible (endpoint IsOnWhatsApp non expose)"
+
+
+# ======================= Quick wins (notes, memoire, vcard, export, digest) =======================
+def _chat_key(ctx):
+    """Cle canonique de la conversation (DM: numero ; groupe: jid groupe)."""
+    try:
+        return ns.send_recipient(ctx.chat_jid, getattr(ctx, "lm", {}))
+    except Exception:
+        return ctx.chat_jid
+
+
+@command("note", desc="Prendre/lister/supprimer des notes: note <texte> | note list | note del <n>",
+         category="Outils", aliases=("notes",))
+def _note(ctx):
+    store = ns.load_json("notes.json", {})
+    key = _chat_key(ctx)
+    items = list(store.get(key, []))
+    sub = (ctx.args[0].lower() if ctx.args else "")
+    if not ctx.text.strip() or sub == "list":
+        if not items:
+            return "🗒️ aucune note. ajoute: %snote <texte>" % ctx.prefix
+        return "🗒️ Notes :\n" + "\n".join("%d. %s" % (i + 1, n) for i, n in enumerate(items))
+    if sub == "del" and len(ctx.args) >= 2:
+        try:
+            idx = int(ctx.args[1]) - 1
+        except ValueError:
+            return "usage: %snote del <numero>" % ctx.prefix
+        if 0 <= idx < len(items):
+            removed = items.pop(idx)
+            store[key] = items
+            ns.save_json("notes.json", store)
+            return "🗑️ note supprimee : " + removed[:60]
+        return "🚫 numero hors limite"
+    if sub == "clear":
+        store[key] = []
+        ns.save_json("notes.json", store)
+        return "🧹 notes effacees"
+    if getattr(ctx, "dry", False):
+        return "[DRY] ajouterait la note"
+    items.append(ctx.text.strip()[:500])
+    store[key] = items
+    ns.save_json("notes.json", store)
+    return "✅ note enregistree (%d au total)" % len(items)
+
+
+@command("remember", desc="Memoriser un fait sur ce contact (reutilise par l'IA): remember <fait>",
+         category="Outils", aliases=("memory", "forget"))
+def _remember(ctx):
+    store = ns.load_json("memory.json", {})
+    key = _chat_key(ctx)
+    facts = list(store.get(key, []))
+    if ctx.command == "memory":
+        if not facts:
+            return "🧠 aucune memoire pour ce contact. ajoute: %sremember <fait>" % ctx.prefix
+        return "🧠 Memoire :\n" + "\n".join("%d. %s" % (i + 1, f) for i, f in enumerate(facts))
+    if ctx.command == "forget":
+        if ctx.text.strip().lower() in ("all", "tout", "*"):
+            store[key] = []
+            ns.save_json("memory.json", store)
+            return "🧽 memoire effacee"
+        try:
+            idx = int(ctx.args[0]) - 1
+        except (ValueError, IndexError):
+            return "usage: %sforget <numero> | %sforget all" % (ctx.prefix, ctx.prefix)
+        if 0 <= idx < len(facts):
+            removed = facts.pop(idx)
+            store[key] = facts
+            ns.save_json("memory.json", store)
+            return "🗑️ oublie : " + removed[:60]
+        return "🚫 numero hors limite"
+    # remember
+    if not ctx.text.strip():
+        return "usage: %sremember <fait a retenir>" % ctx.prefix
+    if getattr(ctx, "dry", False):
+        return "[DRY] memoriserait le fait"
+    facts.append(ctx.text.strip()[:300])
+    store[key] = facts[-50:]
+    ns.save_json("memory.json", store)
+    return "🧠 memorise (%d fait%s). l'IA s'en servira." % (len(facts), "s" if len(facts) > 1 else "")
+
+
+@command("vcard", desc="Genere une carte de contact: vcard <numero> [nom]", category="Outils")
+def _vcard(ctx):
+    if not ctx.args:
+        return "usage: %svcard <numero> [nom]" % ctx.prefix
+    num = re.sub(r"[^0-9+]", "", ctx.args[0])
+    if not num:
+        return "🚫 numero invalide"
+    name = " ".join(ctx.args[1:]).strip() or num
+    vcf = ("BEGIN:VCARD\nVERSION:3.0\nN:;%s;;;\nFN:%s\nTEL;type=CELL:%s\nEND:VCARD\n"
+           % (name, name, num))
+    if getattr(ctx, "dry", False):
+        return "[DRY] vcard pour %s (%s)" % (name, num)
+    path = _tmp("vcf")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(vcf)
+    except Exception as e:
+        return "🚫 vcard: " + str(e)
+    ok, _m = ctx.send_media(path)
+    return None if ok else "📇 %s : %s" % (name, num)
+
+
+@command("export", desc="Exporte la conversation en fichier texte: export [nombre]", category="Outils")
+def _export(ctx):
+    try:
+        limit = min(2000, max(10, int(ctx.args[0]))) if ctx.args else 500
+    except ValueError:
+        limit = 500
+    if getattr(ctx, "dry", False):
+        return "[DRY] exporterait %d messages" % limit
+    try:
+        con = ns.db_connect()
+        jids = list(ns.equiv_jids(ctx.chat_jid, getattr(ctx, "lm", {})))
+        name = ns.chat_name(con, ctx.chat_jid)
+        ph = ",".join("?" for _ in jids)
+        rows = con.execute(
+            "SELECT sender, content, timestamp, is_from_me, media_type FROM messages "
+            "WHERE chat_jid IN (%s) ORDER BY timestamp DESC LIMIT ?" % ph,
+            tuple(jids) + (limit,)).fetchall()
+        con.close()
+    except Exception as e:
+        return "🚫 export: " + str(e)
+    lines = ["# Conversation : %s" % name, "# Export NOVA — %d messages\n" % len(rows)]
+    for r in reversed(rows):
+        who = ctx.owner_name if r["is_from_me"] else ((r["sender"] or "").split("@")[0] or "?")
+        body = (r["content"] or "").strip() or ("[%s]" % (r["media_type"] or "media"))
+        lines.append("[%s] %s: %s" % (r["timestamp"] or "", who, body))
+    path = _tmp("txt")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+    except Exception as e:
+        return "🚫 ecriture: " + str(e)
+    ok, _m = ctx.send_media(path)
+    return None if ok else "📄 export pret (%d messages)" % len(rows)
+
+
+@command("digest", desc="Resume les messages recents de la conversation", category="Outils",
+         aliases=("resume", "tldr"))
+def _digest(ctx):
+    if getattr(ctx, "dry", False):
+        return "[DRY] resumerait la conversation"
+    try:
+        con = ns.db_connect()
+        jids = list(ns.equiv_jids(ctx.chat_jid, getattr(ctx, "lm", {})))
+        ph = ",".join("?" for _ in jids)
+        rows = con.execute(
+            "SELECT sender, content, is_from_me FROM messages WHERE chat_jid IN (%s) "
+            "AND content<>'' ORDER BY timestamp DESC LIMIT 80" % ph,
+            tuple(jids)).fetchall()
+        con.close()
+    except Exception as e:
+        return "🚫 digest: " + str(e)
+    if not rows:
+        return "🤷 pas assez de messages a resumer"
+    convo = []
+    for r in reversed(rows):
+        who = "Moi" if r["is_from_me"] else ((r["sender"] or "").split("@")[0] or "?")
+        convo.append("%s: %s" % (who, (r["content"] or "")[:200]))
+    prompt = ("Resume en francais, en 4-6 puces concises, les points cles de cette discussion "
+              "WhatsApp (sujets, decisions, questions en attente) :\n\n" + "\n".join(convo))
+    out = ctx.ai(prompt, "Tu resumes fidelement et brievement. Puces uniquement, pas de preambule.")
+    return "📋 Résumé :\n" + (out or "(vide)")
 
 
 # ---- objet contexte (rempli par brain.py) ----
