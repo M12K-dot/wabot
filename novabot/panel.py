@@ -78,6 +78,7 @@ def list_contacts(q="", sort="recent"):
     contacts = ns.load_contacts()
     stats = ns.load_stats().get("per_contact", {})
     lm = ns.load_lidmap()
+    names = ns.load_wa_names()
     out = []
     try:
         con = ns.db_connect()
@@ -93,7 +94,7 @@ def list_contacts(q="", sort="recent"):
         jid = r["jid"]
         if not ns.is_dm(jid):
             continue
-        name = r["name"] or jid.split("@")[0]
+        name = _display_name(jid, r["name"], names, lm)
         if ql and ql not in name.lower() and ql not in jid.lower():
             continue
         canon = ns.send_recipient(jid, lm)
@@ -152,10 +153,23 @@ def _media_preview(media_type):
     return _MEDIA_LABEL.get((media_type or "").lower(), "📎 Média")
 
 
+def _display_name(jid, raw, names, lm):
+    """Nom a afficher : carnet d'adresses prioritaire, sinon nom du chat, sinon numero.
+    Pour les groupes on garde le sujet du groupe (raw)."""
+    if ns.is_group(jid):
+        return raw or jid.split("@")[0]
+    nm = ns.name_for(jid, names, lm)
+    if nm and not nm.isdigit():
+        return nm
+    return raw or (jid.split("@")[0])
+
+
 def chats_list(q="", limit=120):
     """Liste des conversations recentes (DM + groupes) avec apercu du dernier message."""
     out = []
     ql = (q or "").strip().lower()
+    names = ns.load_wa_names()
+    lm = ns.load_lidmap()
     try:
         con = ns.db_connect()
         rows = con.execute(
@@ -164,9 +178,9 @@ def chats_list(q="", limit=120):
         ).fetchall()
         for r in rows:
             jid = r["jid"]
-            if not jid:
+            if not jid or jid == "status@broadcast" or jid.endswith("@newsletter"):
                 continue
-            name = r["name"] or jid.split("@")[0]
+            name = _display_name(jid, r["name"], names, lm)
             if ql and ql not in name.lower() and ql not in jid.lower():
                 continue
             grp = ns.is_group(jid)
@@ -192,10 +206,13 @@ def chats_list(q="", limit=120):
     return {"chats": out}
 
 
-def _sender_name(con, sender, lm):
-    """Nom lisible d'un expediteur de groupe (via chats DM) ou numero."""
+def _sender_name(con, sender, lm, names=None):
+    """Nom lisible d'un expediteur de groupe : carnet WhatsApp, sinon chats DM, sinon numero."""
     if not sender:
         return ""
+    nm = ns.name_for(sender, names if names is not None else ns.load_wa_names(), lm)
+    if nm and not nm.isdigit():
+        return nm
     try:
         canon = ns.send_recipient(sender, lm)
     except Exception:
@@ -212,6 +229,7 @@ def _sender_name(con, sender, lm):
 def thread_messages(jid, limit=60):
     """Fil d'une conversation avec placeholders media + noms d'expediteur en groupe."""
     lm = ns.load_lidmap()
+    names = ns.load_wa_names()
     jids = list(ns.equiv_jids(jid, lm))
     name = jid.split("@")[0]
     grp = ns.is_group(jid)
@@ -222,7 +240,7 @@ def thread_messages(jid, limit=60):
         limit = 60
     try:
         con = ns.db_connect()
-        name = ns.chat_name(con, jid)
+        name = _display_name(jid, ns.chat_name(con, jid), names, lm)
         ph = ",".join("?" for _ in jids)
         rows = con.execute(
             "SELECT id, sender, content, timestamp, is_from_me, media_type "
@@ -235,7 +253,7 @@ def thread_messages(jid, limit=60):
             msgs.append({
                 "id": r["id"],
                 "mine": mine,
-                "sender": ("" if (mine or not grp) else _sender_name(con, r["sender"], lm)),
+                "sender": ("" if (mine or not grp) else _sender_name(con, r["sender"], lm, names)),
                 "content": r["content"] or "",
                 "media": _media_preview(mtype) if mtype else "",
                 "media_type": mtype,

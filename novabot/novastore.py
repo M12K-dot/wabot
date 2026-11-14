@@ -581,3 +581,51 @@ def chat_name(con, chat_jid):
     except Exception:
         pass
     return chat_jid.split("@")[0]
+
+
+# ---- noms du carnet d'adresses WhatsApp (whatsmeow_contacts) ----
+_WA_NAMES_CACHE = {"ts": 0.0, "data": None}
+_WA_NAMES_TTL = 60  # secondes
+
+
+def load_wa_names(force=False):
+    """Carte {numero: nom} depuis whatsmeow_contacts (carnet + pushnames). Cachee ~60s."""
+    now = _time.time()
+    c = _WA_NAMES_CACHE
+    if not force and c["data"] is not None and (now - c["ts"]) < _WA_NAMES_TTL:
+        return c["data"]
+    names = {}
+    con = None
+    try:
+        con = sqlite3.connect("file:" + wa_db() + "?mode=ro", uri=True, timeout=5)
+        rows = con.execute(
+            "SELECT their_jid, full_name, first_name, push_name, business_name "
+            "FROM whatsmeow_contacts"
+        ).fetchall()
+        for their_jid, full_name, first_name, push_name, business_name in rows:
+            num = str(their_jid or "").split("@")[0].split(":")[0]
+            if not num:
+                continue
+            name = (full_name or first_name or push_name or business_name or "").strip()
+            if name:
+                names[num] = name
+    except Exception:
+        pass
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    c["ts"], c["data"] = now, names
+    return names
+
+
+def name_for(jid, names, lm=None):
+    """Meilleur nom lisible pour un JID/numero : carnet WhatsApp sinon le numero."""
+    if not jid:
+        return ""
+    num = str(jid).split("@")[0].split(":")[0]
+    if str(jid).endswith("@lid") and lm:
+        num = lm.get("l2p", {}).get(num, num)
+    return (names or {}).get(num) or num

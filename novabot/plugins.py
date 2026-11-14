@@ -606,8 +606,17 @@ def _tagall(ctx):
     parts = [p for p in (data.get("participants") or []) if p.get("jid")]
     if not parts:
         return "aucun membre trouve"
-    jids = [p["jid"] for p in parts]
-    users = [p.get("user", "") for p in parts]
+    # Resout chaque participant en numero de telephone (lid -> phone) pour que
+    # WhatsApp affiche le nom enregistre au lieu du numero brut.
+    lm = getattr(ctx, "lm", {}) or {}
+    jids, users = [], []
+    for p in parts:
+        phone_jid = ns.send_recipient(p["jid"], lm)
+        num = phone_jid.split("@")[0].split(":")[0] or p.get("user", "")
+        if not num:
+            continue
+        jids.append(phone_jid)
+        users.append(num)
     titre = (ctx.text or "").strip()
     lines = []
     if titre:
