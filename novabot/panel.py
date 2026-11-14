@@ -694,6 +694,7 @@ label{font-size:.82rem;color:var(--muted);display:block;margin-bottom:6px;font-w
 .wa-row .wa-rn{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wa-row .wa-rtime{font-size:.68rem;color:var(--faint);flex:none}
 .wa-row .wa-rp{font-size:.8rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.wa [hidden]{display:none!important}
 .wa-thread{position:relative;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--sh);display:flex;flex-direction:column;overflow:hidden}
 .wa-empty{position:absolute;inset:0;display:grid;place-items:center;color:var(--faint);font-weight:500;padding:24px;text-align:center}
 .wa-head{display:flex;align-items:center;gap:11px;padding:10px 13px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--bg) 70%,transparent);backdrop-filter:blur(8px)}
