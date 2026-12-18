@@ -276,12 +276,16 @@ def media_list(type_filter="", q="", page=0, per_page=MEDIA_PER_PAGE):
         per_page = max(1, min(200, int(per_page)))
     except (TypeError, ValueError):
         per_page = MEDIA_PER_PAGE
-    where = ["m.media_type IS NOT NULL", "m.media_type <> ''"]
-    params = []
     tf = (type_filter or "").strip().lower()
-    if tf in _MEDIA_TYPES:
-        where.append("m.media_type = ?")
-        params.append(tf)
+    params = []
+    if tf == "statut":
+        # Statuts WhatsApp : tout le chat status@broadcast (texte + media), sans filtre media_type.
+        where = ["m.chat_jid = 'status@broadcast'"]
+    else:
+        where = ["m.media_type IS NOT NULL", "m.media_type <> ''"]
+        if tf in _MEDIA_TYPES:
+            where.append("m.media_type = ?")
+            params.append(tf)
     ql = (q or "").strip()
     if ql:
         where.append("(c.name LIKE ? OR m.chat_jid LIKE ?)")
@@ -297,7 +301,7 @@ def media_list(type_filter="", q="", page=0, per_page=MEDIA_PER_PAGE):
         ).fetchone()["n"]
         rows = con.execute(
             "SELECT m.id, m.chat_jid, m.sender, m.media_type, m.filename, m.file_length, "
-            "m.timestamp, c.name AS cname FROM messages m "
+            "m.timestamp, m.content, c.name AS cname FROM messages m "
             "LEFT JOIN chats c ON c.jid = m.chat_jid WHERE " + wsql +
             " ORDER BY m.timestamp DESC LIMIT ? OFFSET ?",
             tuple(params) + (per_page, page * per_page)
@@ -309,7 +313,7 @@ def media_list(type_filter="", q="", page=0, per_page=MEDIA_PER_PAGE):
                 "chat_jid": r["chat_jid"], "id": r["id"], "sender": r["sender"] or "",
                 "name": name, "type": r["media_type"] or "",
                 "filename": r["filename"] or "", "size": r["file_length"] or 0,
-                "time": r["timestamp"] or "",
+                "time": r["timestamp"] or "", "content": r["content"] or "",
             })
     except Exception as e:
         LOG.append("media_list erreur: " + str(e))
@@ -733,6 +737,24 @@ label{font-size:.82rem;color:var(--muted);display:block;margin-bottom:6px;font-w
   .wa:not(.open) .wa-thread{display:none}
   .wa-back{display:grid}
 }
+.wa-compose{display:flex;gap:8px;padding:10px;border-top:1px solid var(--line);background:var(--card)}
+.wa-compose input{flex:1}
+.wa-compose .iconbtn{flex:none;background:var(--accent);color:var(--accent-ink);border-color:transparent}
+
+/* ---------- festive 3D layer ---------- */
+.card,.stat{transform-style:preserve-3d;transition:transform .25s cubic-bezier(.2,.7,.3,1),box-shadow .25s}
+.card:hover,.stat:hover{transform:perspective(900px) translateY(-4px) rotateX(2.5deg);box-shadow:var(--sh-lg)}
+.stat::after{content:"";position:absolute;top:0;left:0;right:0;height:3px;background:var(--grad);opacity:.8}
+.logo .mark{background:linear-gradient(135deg,var(--accent),var(--blue),var(--warn),var(--accent));background-size:300% 300%;animation:festgrad 7s ease infinite}
+@keyframes festgrad{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
+.logo .mark:hover{animation-duration:2s}
+/* drifting festive bokeh lights */
+body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.5;background:
+  radial-gradient(120px 120px at 20% 30%,color-mix(in srgb,var(--accent) 22%,transparent),transparent 70%),
+  radial-gradient(160px 160px at 80% 70%,color-mix(in srgb,var(--blue) 20%,transparent),transparent 70%),
+  radial-gradient(100px 100px at 60% 15%,color-mix(in srgb,var(--warn) 18%,transparent),transparent 70%);
+  animation:floatlights 18s ease-in-out infinite alternate}
+@keyframes floatlights{from{transform:translateY(0) scale(1)}to{transform:translateY(-26px) scale(1.06)}}
 </style></head>
 <body>
 <a href="#main" class="skip">Aller au contenu</a>
@@ -798,6 +820,10 @@ label{font-size:.82rem;color:var(--muted);display:block;margin-bottom:6px;font-w
           <button class="iconbtn" id="waReload" aria-label="Rafraichir la discussion" title="Rafraichir">⟳</button>
         </div>
         <div class="wa-bubbles" id="waBubbles" aria-live="polite"></div>
+        <form class="wa-compose" id="waCompose" hidden>
+          <input id="waInput" placeholder="Message…" autocomplete="off" aria-label="Message a envoyer">
+          <button type="submit" class="iconbtn" id="waSendBtn" title="Envoyer" aria-label="Envoyer">➤</button>
+        </form>
       </div>
     </div>
   </section>
@@ -957,6 +983,7 @@ label{font-size:.82rem;color:var(--muted);display:block;margin-bottom:6px;font-w
         <option value="audio">Audio</option>
         <option value="document">Documents</option>
         <option value="sticker">Stickers</option>
+        <option value="statut">📢 Statuts (live)</option>
       </select>
       <button class="btn btn-ghost" id="mAll" title="Télécharger tous les médias de la page">⬇ Tout (page)</button>
       <span class="badge" id="mCount">—</span>
@@ -1063,7 +1090,7 @@ $$('.tab').forEach(t=>t.onclick=()=>{
   if(d==='contacts')loadContacts();
   if(d==='plugins')loadPlugins();
   if(d==='automations')loadAutomations();
-  if(d==='media')loadMedia(true);
+  if(d==='media'){loadMedia(true);mediaLive(true);}else{mediaLive(false);}
 });
 
 /* ---------- DISCUSSIONS (facon WhatsApp) ---------- */
@@ -1092,7 +1119,7 @@ function renderChats(){
 async function openThread(c){
   WA_CUR=c.jid;$('#waRoot').classList.add('open');
   $$('#waChats .wa-row').forEach(r=>r.removeAttribute('aria-current'));
-  $('#waEmpty').hidden=true;$('#waHead').hidden=false;
+  $('#waEmpty').hidden=true;$('#waHead').hidden=false;$('#waCompose').hidden=false;
   $('#waAva').className='wa-ava'+(c.is_group?' grp':'');$('#waAva').textContent=c.initials||(c.is_group?'#':'?');
   $('#waName').textContent=c.name;$('#waSub').textContent=c.is_group?'Groupe':'';
   const bb=$('#waBubbles');bb.innerHTML='<div class="wa-empty" style="position:static">Chargement…</div>';
@@ -1120,7 +1147,8 @@ function renderBubbles(msgs){
 }
 function waDayLabel(day){try{const d=new Date(day+'T00:00');const n=new Date();const y=new Date(n);y.setDate(n.getDate()-1);if(d.toDateString()===n.toDateString())return "Aujourd'hui";if(d.toDateString()===y.toDateString())return 'Hier';return d.toLocaleDateString('fr-FR',{weekday:'long',day:'2-digit',month:'long'});}catch(e){return day;}}
 $('#waQ').oninput=renderChats;
-$('#waBack').onclick=()=>{WA_CUR=null;$('#waRoot').classList.remove('open');};
+$('#waBack').onclick=()=>{WA_CUR=null;$('#waRoot').classList.remove('open');$('#waCompose').hidden=true;};
+$('#waCompose').onsubmit=async e=>{e.preventDefault();const t=$('#waInput').value.trim();if(!t||!WA_CUR)return;$('#waSendBtn').disabled=true;const r=await api('/api/send',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jid:WA_CUR,message:t})});$('#waSendBtn').disabled=false;if(r&&r.ok){$('#waInput').value='';toast('Message envoye','ok');const c=WA_CHATS.find(x=>x.jid===WA_CUR);if(c)openThread(c);}else{toast((r&&r.msg)||'Echec envoi','warn');}};
 $('#waReload').onclick=()=>{if(WA_CUR){const c=WA_CHATS.find(x=>x.jid===WA_CUR);if(c)openThread(c);}};
 
 /* STATE */
@@ -1379,14 +1407,22 @@ async function loadMedia(reset){
   const type=$('#mtype').value, q=$('#mq').value;
   const d=await api('/api/media?type='+encodeURIComponent(type)+'&q='+encodeURIComponent(q)+'&page='+mediaPage);
   const items=d.items||[]; mediaTotal=d.total||0;
-  $('#mCount').textContent=mediaTotal+' média'+(mediaTotal>1?'s':'');
+  const unit=(type==='statut')?'statut':'média';
+  $('#mCount').textContent=mediaTotal+' '+unit+(mediaTotal>1?'s':'');
   if(!items.length){
     grid.innerHTML='<div class="empty" style="grid-column:1/-1"><span class="ei">🖼</span><b>Aucun média</b><small>'+((q||type)?'Aucun résultat pour ce filtre.':'Les médias échangés apparaîtront ici.')+'</small></div>';
     $('#mPager').innerHTML='';return;
   }
   grid.innerHTML=items.map(m=>{
-    const t=esc(m.type||'document');
     const base='/api/media/file?chat='+encodeURIComponent(m.chat_jid)+'&id='+encodeURIComponent(m.id);
+    if(!m.type){ // statut texte (pas de media)
+      return '<div class="mitem"><div class="mthumb"><span class="mph">💬</span></div>'+
+        '<div class="mbody"><div class="mnm" title="'+esc(m.name)+'">'+esc((m.sender||'').split('@')[0]||m.name)+'</div>'+
+        '<div class="mmeta">'+esc(fmtTime(m.time))+'</div>'+
+        '<div class="mmeta" style="white-space:normal;-webkit-line-clamp:unset">'+esc(m.content||'—')+'</div>'+
+        '</div></div>';
+    }
+    const t=esc(m.type||'document');
     const isImg=(m.type==='image'||m.type==='sticker');
     const thumb=isImg
       ? '<img loading="lazy" src="'+base+'&inline=1" alt="'+esc(m.filename||m.type)+'" onerror="this.onerror=null;this.outerHTML=\'<span class=\\\'mph\\\'>🚫</span>\'">'
@@ -1414,6 +1450,11 @@ function renderMediaPager(){
 }
 let mqt;$('#mq').oninput=()=>{clearTimeout(mqt);mqt=setTimeout(()=>loadMedia(true),280);};
 $('#mtype').onchange=()=>loadMedia(true);
+let mediaTimer=null;
+function mediaLive(on){
+  if(mediaTimer){clearInterval(mediaTimer);mediaTimer=null;}
+  if(on){mediaTimer=setInterval(()=>{if(!document.hidden && !$('#p-media').hidden)loadMedia();},10000);}
+}
 $('#mAll').onclick=()=>{
   const links=$$('#mediaGrid .mdl a[download]');
   if(!links.length){toast('Rien à télécharger','warn');return;}
@@ -1695,6 +1736,21 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 ok, msg = stop_brain()
             return self._send(200, {"ok": ok, "msg": msg})
+        if path == "/api/send":
+            jid = (b.get("jid") or "").strip()
+            msg = (b.get("message") or "").strip()[:4096]
+            if not jid or not msg:
+                return self._send(200, {"ok": False, "msg": "jid/message requis"})
+            try:
+                rcpt = ns.send_recipient(jid, ns.load_lidmap())
+                payload = json.dumps({"recipient": rcpt, "message": msg}).encode("utf-8")
+                req = urllib.request.Request(ns.bridge_url() + "/api/send", data=payload,
+                                             headers={"content-type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    r.read()
+                return self._send(200, {"ok": True})
+            except Exception as e:
+                return self._send(200, {"ok": False, "msg": str(e)})
         self._send(404, {"error": "not found"})
 
 
