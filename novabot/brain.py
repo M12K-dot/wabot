@@ -1276,6 +1276,7 @@ if __name__ == "__main__":
     _lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         _lock.bind(("127.0.0.1", 47653))  # shortcut: port fixe; change-le si deja pris par autre chose
+        _lock.listen(1)  # Windows autorise un 2e bind sans listen() : l'ecoute fait echouer le 2e bind.
     except OSError:
         print("NOVA deja en cours (un autre brain.py tourne). Arret.")
         sys.exit(1)
