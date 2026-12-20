@@ -363,6 +363,33 @@ def handle_event(ev, lm, dry, owner_num):
     auto = ns.load_automations()
     owner_jid = (owner_num + "@s.whatsapp.net") if owner_num else None
 
+    if t == "viewonce":
+        # Vue unique recue : la reveler automatiquement dans ma propre conversation.
+        if not settings.get("viewonce_auto", True) or not owner_jid:
+            return
+        chat, mid = ev.get("chat"), ev.get("id")
+        if not chat or not mid:
+            return
+        con = ns.db_connect()
+        row = con.execute("SELECT media_type, content FROM messages WHERE chat_jid=? AND id=? LIMIT 1",
+                          (chat, mid)).fetchone()
+        auteur = _name_of(con, chat, lm)
+        con.close()
+        mt = (row["media_type"] if row else "") or ""
+        if dry:
+            print("  -> [DRY viewonce] %s %s" % (chat, mid))
+            return
+        if mt in ("image", "video", "audio"):
+            path, err = _download_by_id(mid, chat)
+            if path:
+                send_media(owner_jid, path)
+                print("  -> vue unique revelee -> moi (%s)" % auteur)
+            else:
+                print("  -> vue unique: echec dl (%s)" % err)
+        elif row and (row["content"] or "").strip():
+            send_whatsapp(owner_jid, "👁️ vue unique de %s :\n%s" % (auteur, (row["content"] or "").strip()))
+        return
+
     if t in ("join", "leave"):
         group = ev.get("group")
         parts = ev.get("participants") or []
@@ -535,6 +562,36 @@ def handle_command(con, chat, row, settings, contacts, lm, dry, start_ts):
         path, info = _download_media(con, chat, lm, tuple(types))
         return (path, "") if path else (None, str(info))
 
+    _owner_jid = (snum + "@s.whatsapp.net") if row["is_from_me"] else None
+
+    def _self_media(path):
+        # Envoie un media dans la conversation avec soi-meme (pas dans le chat du contact).
+        if dry:
+            print("  -> [DRY self media] " + str(path))
+            return True, "dry"
+        if not _owner_jid:
+            return False, "pas de jid proprietaire"
+        return send_media(_owner_jid, path)
+
+    def _self_text(t):
+        if dry:
+            print("  -> [DRY self text] " + str(t)[:60])
+            return True
+        return _send_to(_owner_jid, t) if _owner_jid else False
+
+    def _revoke_cur(mid, sender=None, from_me=True):
+        # Supprime pour tout le monde un message du chat courant (ex: le .vv chez le contact).
+        if dry:
+            print("  -> [DRY revoke] " + str(mid))
+            return
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                ns.bridge_url() + "/api/delete",
+                data=json.dumps({"chat": chat, "id": mid, "sender": sender or chat, "from_me": bool(from_me)}).encode("utf-8"),
+                headers={"content-type": "application/json"}, method="POST"), timeout=15)
+        except Exception:
+            pass
+
     def _send_mentions(rcpt, text, mentions):
         if dry:
             print("  -> [DRY mentions] %s" % str(text)[:50])
@@ -546,6 +603,8 @@ def handle_command(con, chat, row, settings, contacts, lm, dry, start_ts):
         chat_jid=chat, sender=(row["sender"] or chat), is_group=is_group, is_owner=bool(row["is_from_me"]),
         is_sudo=is_sudo, command=name, args=args, text=text, owner_name=settings["owner_name"], prefix=prefix, dry=dry,
         settings=settings, lm=lm, uptime=time.time() - start_ts,
+        quoted_id=(row["quoted_id"] if "quoted_id" in row.keys() else None),
+        msg_id=row["id"], self_media=_self_media, self_text=_self_text, revoke=_revoke_cur,
         owner_jid=((snum + "@s.whatsapp.net") if row["is_from_me"] else None),
         send=_send, send_media=_send_media, ai=_ai, history=_history, samples=_samples, participants=_participants,
         send_to=_send_to, enabled_contacts=_enabled_contacts, broadcast=_broadcast,
@@ -999,7 +1058,7 @@ def main():
             lm = ns.load_lidmap()
             con = ns.db_connect()
             rows = con.execute(
-                "SELECT id, chat_jid, sender, content, is_from_me, timestamp "
+                "SELECT id, chat_jid, sender, content, is_from_me, timestamp, quoted_id "
                 "FROM messages ORDER BY timestamp DESC LIMIT 60"
             ).fetchall()
             for r in reversed(rows):

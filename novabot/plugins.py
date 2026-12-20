@@ -138,6 +138,16 @@ def _http_bytes(url, timeout=12, headers=None):
         return r.read(_HTTP_MAX)
 
 
+def _http_post_json(url, payload, timeout=9, internal=False):
+    if not internal:
+        _guard_url(url)
+    data = json.dumps(payload).encode("utf-8")
+    h = {"User-Agent": "Mozilla/5.0 (NOVA-bot)", "content-type": "application/json"}
+    req = urllib.request.Request(url, data=data, headers=h, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read(_HTTP_MAX).decode("utf-8", "replace"))
+
+
 def _enc(s):
     return urllib.parse.quote(s or "", safe="")
 
@@ -202,7 +212,7 @@ def _tr(ctx):
     return out or "(traduction indisponible)"
 
 
-@command("sum", desc="Resume la conversation recente", category="IA", aliases=("resume",))
+@command("sum", desc="Resume la conversation recente", category="IA", aliases=("resumer",))
 def _sum(ctx):
     hist = ctx.history(40)
     if not hist:
@@ -448,7 +458,10 @@ def _space(ctx):
 def _meteo(ctx):
     v = ctx.text.strip() or "Douala"
     try:
-        return "🌦 " + _http_get("https://wttr.in/%s?format=3&lang=fr" % _enc(v), timeout=9).strip()
+        # wttr.in ne renvoie du texte simple qu'avec un User-Agent type curl (sinon page HTML).
+        out = _http_get("https://wttr.in/%s?format=3&lang=fr" % _enc(v), timeout=9,
+                        headers={"User-Agent": "curl/8.0"}).strip()
+        return ("🌦 " + out) if out and not out.startswith("<") else "meteo indisponible"
     except Exception:
         return "meteo indisponible (hors-ligne ?)"
 
@@ -457,9 +470,19 @@ def _meteo(ctx):
 def _wiki(ctx):
     if not ctx.text.strip():
         return "usage: %swiki <sujet>" % ctx.prefix
+    q = ctx.text.strip()
+
+    def _summary(key):
+        d = _http_json("https://fr.wikipedia.org/api/rest_v1/page/summary/" + _enc(key), timeout=9)
+        return None if d.get("type") == "disambiguation" else d.get("extract")
+
     try:
-        d = _http_json("https://fr.wikipedia.org/api/rest_v1/page/summary/" + _enc(ctx.text.strip().replace(" ", "_")), timeout=9)
-        ex = d.get("extract")
+        ex = _summary(q.replace(" ", "_"))
+        if not ex:  # homonymie ou absent -> recherche le vrai article
+            res = _http_json("https://fr.wikipedia.org/w/rest.php/v1/search/page?limit=1&q=" + _enc(q), timeout=9)
+            pages = res.get("pages") or []
+            if pages:
+                ex = _summary(pages[0]["key"])
         return ("📖 " + ex) if ex else "aucun resultat Wikipedia"
     except Exception:
         return "Wikipedia indisponible"
@@ -498,8 +521,8 @@ def _convert(ctx):
         return "usage: %sconvert 100 usd eur" % ctx.prefix
     amt, src, dst = ctx.args[0], ctx.args[1].upper(), ctx.args[2].upper()
     try:
-        d = _http_json("https://api.exchangerate.host/convert?from=%s&to=%s&amount=%s" % (src, dst, _enc(amt)), timeout=9)
-        res = d.get("result")
+        d = _http_json("https://api.frankfurter.app/latest?amount=%s&from=%s&to=%s" % (_enc(amt), src, dst), timeout=9)
+        res = (d.get("rates") or {}).get(dst)
         return "💱 %s %s = %.2f %s" % (amt, src, float(res), dst) if res is not None else "conversion indisponible"
     except Exception:
         return "service de change indisponible"
@@ -509,12 +532,20 @@ def _convert(ctx):
 def _pays(ctx):
     if not ctx.text.strip():
         return "usage: %spays <nom>" % ctx.prefix
+    nom = ctx.text.strip()
     try:
-        d = _http_json("https://restcountries.com/v3.1/name/%s?fields=name,capital,population,region,flag" % _enc(ctx.text.strip()), timeout=9)
-        c = d[0]
-        return "%s %s · capitale: %s · pop: %s · region: %s" % (
-            c.get("flag", ""), c.get("name", {}).get("common", ""), (c.get("capital") or ["?"])[0],
-            format(c.get("population", 0), ",").replace(",", " "), c.get("region", ""))
+        cap = _http_post_json("https://countriesnow.space/api/v0.1/countries/capital", {"country": nom}).get("data", {})
+        if not cap.get("name"):
+            return "pays introuvable"
+        pop = ""
+        try:
+            counts = _http_post_json("https://countriesnow.space/api/v0.1/countries/population",
+                                     {"country": nom}).get("data", {}).get("populationCounts", [])
+            if counts:
+                pop = " · pop: " + format(int(counts[-1].get("value") or 0), ",").replace(",", " ")
+        except Exception:
+            pass
+        return "🏳️ %s · capitale: %s%s (%s)" % (cap.get("name", nom), cap.get("capital", "?"), pop, cap.get("iso2", ""))
     except Exception:
         return "pays introuvable"
 
@@ -546,8 +577,8 @@ def _chienfait(ctx):
 @command("citationweb", desc="Citation (web)", category="Web")
 def _citationweb(ctx):
     try:
-        d = _http_json("https://api.quotable.io/random", timeout=9)
-        return "« %s » — %s" % (d.get("content", ""), d.get("author", ""))
+        d = _http_json("https://zenquotes.io/api/random", timeout=9)[0]
+        return "« %s » — %s" % (d.get("q", ""), d.get("a", ""))
     except Exception:
         return "service indisponible"
 
@@ -555,8 +586,8 @@ def _citationweb(ctx):
 @command("blagueweb", desc="Blague (web)", category="Web")
 def _blagueweb(ctx):
     try:
-        d = _http_json("https://official-joke-api.appspot.com/random_joke", timeout=9)
-        return "😄 %s\n%s" % (d.get("setup", ""), d.get("punchline", ""))
+        out = _http_get("https://v2.jokeapi.dev/joke/Any?lang=fr&format=txt&safe-mode", timeout=9).strip()
+        return ("😄 " + out) if out and not out.startswith("<") else "service indisponible"
     except Exception:
         return "service indisponible"
 
@@ -586,8 +617,8 @@ def _raccourci(ctx):
 def _heure(ctx):
     z = ctx.text.strip() or "Europe/Paris"
     try:
-        d = _http_json("http://worldtimeapi.org/api/timezone/" + _enc(z), timeout=9)
-        dt = d.get("datetime", "")
+        d = _http_json("https://timeapi.io/api/time/current/zone?timeZone=" + _enc(z), timeout=9)
+        dt = d.get("dateTime", "")
         return "🕒 %s : %s" % (z, dt[:19].replace("T", " ")) if dt else "zone inconnue (ex: Europe/Paris, Africa/Douala)"
     except Exception:
         return "zone inconnue (ex: Europe/Paris, Africa/Douala)"
@@ -907,12 +938,27 @@ def _vacances(ctx):
 @command("plugins", desc="Liste actives/desactives", category="Bot")
 def _plugins(ctx):
     dis = set(ctx.settings.get("plugins_disabled", []) or [])
-    on = [p["name"] for p in REGISTRY if p["name"] not in dis]
-    off = sorted(dis)
-    out = "✅ actifs (%d): %s" % (len(on), ", ".join(sorted(on)))
-    if off:
-        out += "\n⛔ off (%d): %s" % (len(off), ", ".join(off))
-    return out
+    # .plugin <nom> : detail d'un plugin (role, alias, categorie, etat)
+    if ctx.args:
+        q = ctx.args[0].lower().lstrip(ctx.prefix)
+        p = _BY_NAME.get(q)
+        if not p:
+            return "plugin introuvable : %s (tape %splugin)" % (q, ctx.prefix)
+        etat = "⛔ desactive" if p["name"] in dis else "✅ actif"
+        al = (" · alias: " + ", ".join(p["aliases"])) if p["aliases"] else ""
+        return "🔌 *%s%s* (%s)\n%s\ncategorie: %s%s" % (
+            ctx.prefix, p["name"], etat, p["desc"] or "(pas de description)", p["category"], al)
+    # .plugin : liste par categorie avec role + etat (style Levanter)
+    cats = {}
+    for p in REGISTRY:
+        cats.setdefault(p["category"], []).append(p)
+    out = "🔌 *Plugins NOVA* (%d) — %splugin <nom> pour le detail\n" % (len(REGISTRY), ctx.prefix)
+    for cat in sorted(cats):
+        out += "\n*%s*\n" % cat
+        for p in sorted(cats[cat], key=lambda x: x["name"]):
+            mark = "⛔" if p["name"] in dis else "•"
+            out += "  %s %s%s — %s\n" % (mark, ctx.prefix, p["name"], p["desc"])
+    return out.rstrip()
 
 
 @command("on", desc="Active un plugin: on <nom>", category="Bot")
@@ -2237,19 +2283,30 @@ def _download_url(ctx, kind="video", query=None):
     try:
         outtmpl = os.path.join(d, "%(title).50s.%(ext)s")
         cmd = _ytdlp_cmd() + ["--ignore-config", "--no-exec", "--no-plugin-dirs",
-                              "--no-playlist", "--no-warnings", "--max-filesize", "80M", "-o", outtmpl]
+                              "--no-playlist", "--no-warnings", "--max-filesize", "64M", "-o", outtmpl]
         if kind == "audio":
             cmd += ["-x", "--audio-format", "mp3"]
         else:
-            cmd += ["-f", "mp4/bv*+ba/best", "--merge-output-format", "mp4"]
+            # <=480p mp4 : reste sous la limite d'envoi WhatsApp et telecharge aussi les gros clips
+            cmd += ["-f", "b[height<=480][ext=mp4]/bv*[height<=480]+ba/b[height<=480]/best[ext=mp4]/best",
+                    "--merge-output-format", "mp4"]
+        cb = (ctx.settings.get("dl_cookies_browser") or "").strip()
+        if cb:  # passe les cookies du navigateur (ex: sites anti-bot type pornhub)
+            cmd += ["--cookies-from-browser", cb]
         cmd += ["--", src]
         ok, e = _run(cmd, timeout=300)
         if not ok:
-            return "🚫 echec telechargement" + ((" (" + e[:90] + ")") if e else "")
+            el = (e or "").lower()
+            if "larger than" in el:
+                return "🚫 video trop lourde (>64 Mo). Essaie l'audio: %smp3 <url>" % ctx.prefix
+            if any(k in el for k in ("410", "404", "gone", "unavailable", "removed",
+                                     "private video", "no longer available", "has been deleted")):
+                return "🚫 video indisponible ou supprimee (lien mort)"
+            return "🚫 echec telechargement" + ((" (" + e[:160] + ")") if e else "")
         files = [os.path.join(d, f) for f in os.listdir(d)] if os.path.isdir(d) else []
         files = [f for f in files if os.path.isfile(f) and not f.endswith((".part", ".ytdl", ".temp"))]
         if not files:
-            return "🚫 aucun fichier produit"
+            return "🚫 aucun fichier produit (clip >64 Mo ou format indisponible)"
         f = max(files, key=os.path.getsize)
         ok2, msg = ctx.send_media(f)
         return None if ok2 else "🚫 echec envoi: " + str(msg)
@@ -2285,6 +2342,152 @@ register("yts", (), "Recherche YouTube (yt-dlp)", "Download", lambda ctx: _yt_di
 register("img", (), "Recherche d'image (besoin API)", "Download", lambda ctx: "🔧 recherche d'image : besoin d'une API")
 register("apk", (), "APK (besoin source/API)", "Download", lambda ctx: "🔧 apk : besoin d'une source/API")
 register("mediafire", (), "Mediafire (besoin scrape)", "Download", lambda ctx: "🔧 mediafire : non supporte (scrape requis)")
+
+
+# ---- Statuts WhatsApp (status@broadcast) ----
+_STATUS_JID = "status@broadcast"
+_STATUS_SCAN = 400   # lignes recentes scannees
+_STATUS_MAX = 10     # medias renvoyes par contact
+
+
+def _statut_rows(con):
+    return con.execute(
+        "SELECT id, sender, timestamp, media_type, content FROM messages "
+        "WHERE chat_jid=? ORDER BY timestamp DESC LIMIT ?",
+        (_STATUS_JID, _STATUS_SCAN)).fetchall()
+
+
+def _statut_list(con, names, lm, prefix):
+    rows = _statut_rows(con)
+    if not rows:
+        return "📭 aucun statut recent en memoire"
+    agg = {}  # sender -> [nom, nb_media, nb_txt, dernier_ts]
+    order = []
+    for r in rows:
+        snd = r["sender"] or "?"
+        if snd not in agg:
+            agg[snd] = [ns.name_for(snd, names, lm), 0, 0, r["timestamp"] or ""]
+            order.append(snd)
+        if (r["media_type"] or "") in ("image", "video"):
+            agg[snd][1] += 1
+        else:
+            agg[snd][2] += 1
+    lines = ["📸 Statuts recents (%d contacts) :" % len(order)]
+    for snd in order[:30]:
+        nom, nm, nt, _ts = agg[snd]
+        parts = []
+        if nm:
+            parts.append("%d media" % nm)
+        if nt:
+            parts.append("%d texte" % nt)
+        lines.append("• %s — %s" % (nom, ", ".join(parts) or "0"))
+    lines.append("\nPour recuperer : %sstatut <nom ou numero>" % prefix)
+    return "\n".join(lines)
+
+
+def _statut_send(ctx, rows, names, lm, who=None):
+    """Telecharge et renvoie une liste de lignes de statut. Retourne un resume."""
+    media = [r for r in rows if (r["media_type"] or "") in ("image", "video")]
+    texts = [r for r in rows if (r["media_type"] or "") not in ("image", "video") and (r["content"] or "").strip()]
+    if getattr(ctx, "dry", False):
+        return "[DRY] %d media + %d texte" % (len(media), len(texts))
+    sent, fails = 0, 0
+    for r in media:
+        path, err = ctx.download_msg(r["id"], _STATUS_JID)
+        if not path:
+            fails += 1
+            continue
+        ok, _m = ctx.send_media(path)
+        sent += 1 if ok else 0
+        fails += 0 if ok else 1
+    for r in texts:
+        auteur = who or ns.name_for(r["sender"], names, lm)
+        ctx.send("📝 statut de %s :\n%s" % (auteur, (r["content"] or "").strip()))
+    total = sent + len(texts)
+    if total == 0:
+        return "🚫 statut : echec du telechargement (%d essais)" % fails
+    extra = " (%d echecs)" % fails if fails else ""
+    cible = (" de %s" % who) if who else ""
+    return "✅ %d statut(s)%s envoye(s)%s" % (total, cible, extra)
+
+
+def _statut_latest(ctx, con, names, lm, n):
+    rows = _statut_rows(con)
+    media = [r for r in rows if (r["media_type"] or "") in ("image", "video")]
+    if not media:
+        return "📭 aucun statut media recent en memoire"
+    return _statut_send(ctx, media[:n], names, lm)
+
+
+def _statut_grab(ctx, con, names, lm, q):
+    rows = _statut_rows(con)
+    if not rows:
+        return "📭 aucun statut recent en memoire"
+    qnum = re.sub(r"[^0-9]", "", q)
+    ql = q.lower()
+    hits = []
+    for r in rows:
+        snd = r["sender"] or ""
+        num = snd.split("@")[0].split(":")[0]
+        nom = ns.name_for(snd, names, lm)
+        if (ql and ql in (nom or "").lower()) or (qnum and len(qnum) >= 4 and qnum in num):
+            hits.append(r)
+    if not hits:
+        return "🔍 aucun statut trouve pour « %s ». Tape %sstatut list." % (q, ctx.prefix)
+    who = ns.name_for(hits[0]["sender"], names, lm)
+    return _statut_send(ctx, hits[:_STATUS_MAX], names, lm, who=who)
+
+
+@command("statut", desc="Telecharge les statuts WhatsApp: statut [N | nom/numero | list]", category="Download",
+         aliases=("status", "statuts", "sw", "vv"))
+def _statut(ctx):
+    try:
+        con = ns.db_connect()
+    except Exception as e:
+        return "🚫 statut: " + str(e)
+    try:
+        names = ns.load_wa_names()
+        lm = getattr(ctx, "lm", {}) or {}
+        # Reponse a un statut precis (.vv en citant le statut) : telecharger celui-la.
+        qid = getattr(ctx, "quoted_id", None)
+        if qid:
+            # Reponse a un statut OU a une vue unique (n'importe quel chat) : reveler chez soi.
+            # Tout va dans MA conversation ; jamais un mot dans le chat du contact.
+            self_media = getattr(ctx, "self_media", None)
+            self_text = getattr(ctx, "self_text", None)
+            notify = self_text or (lambda m: None)  # pas de self_text -> on ne poste rien au contact
+            r = con.execute("SELECT id, chat_jid, sender, timestamp, media_type, content FROM messages "
+                            "WHERE id=? ORDER BY timestamp DESC LIMIT 1", (qid,)).fetchone()
+            if not r:
+                notify("🔍 .vv: media cite introuvable (recu avant la maj, ou deja expire). "
+                       "Les nouvelles vues uniques sont captees automatiquement.")
+            elif (r["media_type"] or "") in ("image", "video", "audio"):
+                path, err = ctx.download_msg(r["id"], r["chat_jid"])
+                if path:
+                    (self_media or ctx.send_media)(path)
+                else:
+                    notify("🚫 .vv: echec du telechargement (%s)" % (err or ""))
+            elif (r["content"] or "").strip():
+                notify("👁️ %s :\n%s" % (ns.name_for(r["sender"], names, lm), r["content"].strip()))
+            # Supprimer le .vv chez le contact (revoke, possible seulement si c'est le proprietaire).
+            mid = getattr(ctx, "msg_id", None)
+            rev = getattr(ctx, "revoke", None)
+            if mid and rev and getattr(ctx, "is_owner", False):
+                rev(mid, None, True)
+            return None  # rien dans le chat du contact
+        q = " ".join(ctx.args).strip()
+        if not q:
+            return _statut_latest(ctx, con, names, lm, 1)
+        if q.lower() in ("list", "liste", "?"):
+            return _statut_list(con, names, lm, ctx.prefix)
+        if q.isdigit():
+            return _statut_latest(ctx, con, names, lm, min(_STATUS_MAX, max(1, int(q))))
+        return _statut_grab(ctx, con, names, lm, q)
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
 
 
 # ---- Alias Levanter ----
@@ -2625,7 +2828,7 @@ def _export(ctx):
 
 
 @command("digest", desc="Resume les messages recents de la conversation", category="Outils",
-         aliases=("resume", "tldr"))
+         aliases=("tldr",))
 def _digest(ctx):
     if getattr(ctx, "dry", False):
         return "[DRY] resumerait la conversation"
