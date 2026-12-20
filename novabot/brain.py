@@ -474,7 +474,7 @@ def handle_event(ev, lm, dry, owner_num):
         return
 
 
-def handle_command(con, chat, row, settings, contacts, lm, dry, start_ts):
+def handle_command(con, chat, row, settings, contacts, lm, dry, start_ts, owner_num=""):
     prefix = settings["command_prefix"]
     content = (row["content"] or "").strip()
     body = content[len(prefix):].strip()
@@ -562,7 +562,9 @@ def handle_command(con, chat, row, settings, contacts, lm, dry, start_ts):
         path, info = _download_media(con, chat, lm, tuple(types))
         return (path, "") if path else (None, str(info))
 
-    _owner_jid = (snum + "@s.whatsapp.net") if row["is_from_me"] else None
+    # Conversation avec soi-meme : resoudre le LID proprietaire en numero via le lidmap
+    # (row["sender"] et owner_num peuvent etre des LID non resolubles en @s.whatsapp.net).
+    _owner_jid = (lm["l2p"].get(owner_num, owner_num) + "@s.whatsapp.net") if (row["is_from_me"] and owner_num) else None
 
     def _self_media(path):
         # Envoie un media dans la conversation avec soi-meme (pas dans le chat du contact).
@@ -605,7 +607,7 @@ def handle_command(con, chat, row, settings, contacts, lm, dry, start_ts):
         settings=settings, lm=lm, uptime=time.time() - start_ts,
         quoted_id=(row["quoted_id"] if "quoted_id" in row.keys() else None),
         msg_id=row["id"], self_media=_self_media, self_text=_self_text, revoke=_revoke_cur,
-        owner_jid=((snum + "@s.whatsapp.net") if row["is_from_me"] else None),
+        owner_jid=_owner_jid,
         send=_send, send_media=_send_media, ai=_ai, history=_history, samples=_samples, participants=_participants,
         send_to=_send_to, enabled_contacts=_enabled_contacts, broadcast=_broadcast,
         download_last=_download_last, download_msg=_download_by_id, send_mentions=_send_mentions,
@@ -1095,7 +1097,7 @@ def main():
                                    and bool(ns.equiv_jids(chat, lm) & wl)))
                     if can_run:
                         try:
-                            handle_command(con, chat, r, settings, contacts, lm, dry, start_ts)
+                            handle_command(con, chat, r, settings, contacts, lm, dry, start_ts, owner_num)
                         except Exception as e:
                             print("cmd erreur:", e)
                         continue
